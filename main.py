@@ -20,7 +20,7 @@ OUT = ROOT / "outputs"
 OUT.mkdir(exist_ok=True)
 
 AGNES_API = "https://apihub.agnes-ai.com"
-AGNES_MODEL = "agnes-video-2.5-flash"
+AGNES_MODEL = "agnes-video-2.5"
 
 app = FastAPI(title="Free AI Cartoon Video Maker API")
 
