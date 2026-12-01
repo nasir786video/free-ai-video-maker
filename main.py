@@ -1,4 +1,3 @@
-
 import os
 import re
 import shutil
@@ -105,17 +104,47 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
     }
 
     with httpx.Client(timeout=90) as client:
-        response = client.post(
-            f"{AGNES_API}/v1/videos",
-            headers=headers,
-            json=payload
-        )
+        response = None
 
-        if response.is_error:
-            raise RuntimeError(
-                f"Agnes create error {response.status_code}: "
-                + response.text[:300]
+        # Retry temporary Agnes busy/rate-limit responses up to 10 times.
+        for retry in range(10):
+            response = client.post(
+                f"{AGNES_API}/v1/videos",
+                headers=headers,
+                json=payload
             )
+
+            if not response.is_error:
+                break
+
+            error_text = response.text[:500].lower()
+            temporary_error = (
+                response.status_code == 429
+                or (
+                    response.status_code == 503
+                    and (
+                        "video_queue_full" in error_text
+                        or "queue is full" in error_text
+                    )
+                )
+            )
+
+            if not temporary_error:
+                raise RuntimeError(
+                    f"Agnes create error {response.status_code}: "
+                    + response.text[:300]
+                )
+
+            if retry == 9:
+                raise RuntimeError(
+                    "Agnes server 10 baar koshish ke baad bhi busy hai. "
+                    "Thodi der baad dobara try karein."
+                )
+
+            time.sleep(60)
+
+        if response is None or response.is_error:
+            raise RuntimeError("Agnes se video request accept nahi hui.")
 
         data = response.json()
         video_id = data.get("video_id")
@@ -296,7 +325,6 @@ async def run_job(job_id, req):
     try:
         JOBS[job_id]["status"] = "processing"
         scenes = []
-        elapsed = 0
 
         for i, clip_seconds in enumerate(scene_durations):
             scene_number = i + 1
@@ -316,7 +344,6 @@ async def run_job(job_id, req):
             )
 
             scenes.append(scene)
-            elapsed += clip_seconds
 
         JOBS[job_id]["message"] = "Sabhi scenes jode ja rahe hain..."
 
