@@ -1,5 +1,6 @@
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -21,7 +22,6 @@ OUT.mkdir(exist_ok=True)
 AGNES_API = "https://apihub.agnes-ai.com"
 AGNES_MODEL = "agnes-video-2.5-flash"
 
-# Temporary job storage. Jobs clear if the server restarts.
 JOBS = {}
 
 app = FastAPI(title="Free AI Cartoon Video Maker API")
@@ -39,7 +39,7 @@ app.mount("/outputs", StaticFiles(directory=str(OUT)), name="outputs")
 
 class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=8, max_length=3000)
-    duration_seconds: int = Field(default=5, ge=4, le=8)
+    duration_seconds: int = Field(default=60, ge=4, le=60)
     aspect_ratio: str = "9:16"
     voice_language: str = "hi"
     add_music: bool = True
@@ -49,22 +49,54 @@ def ffmpeg_path():
     return shutil.which("ffmpeg")
 
 
-def make_video(prompt, ratio, folder, seconds):
+def split_story(prompt, count):
+    sentences = [
+        s.strip() for s in re.split(r"(?<=[.!?।])\s+", prompt)
+        if s.strip()
+    ]
+
+    if len(sentences) < count:
+        words = prompt.split()
+        sentences = []
+        for i in range(count):
+            start = len(words) * i // count
+            end = len(words) * (i + 1) // count
+            part = " ".join(words[start:end])
+            sentences.append(part if part else prompt)
+
+    groups = []
+    for i in range(count):
+        start = len(sentences) * i // count
+        end = len(sentences) * (i + 1) // count
+        part = " ".join(sentences[start:end])
+        groups.append(part or prompt)
+
+    return groups
+
+
+def make_video(prompt, ratio, folder, seconds, scene_number, total):
     api_key = os.getenv("AGNES_API_KEY")
 
     if not api_key:
-        raise RuntimeError(
-            "AGNES_API_KEY Render Environment mein nahi mila."
-        )
+        raise RuntimeError("AGNES_API_KEY Render Environment mein nahi mila.")
 
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json"
     }
 
+    scene_prompt = (
+        "Create a high quality animated cartoon story video. "
+        "Keep the same characters, clothing, faces and visual style "
+        "consistent across all scenes. "
+        f"This is scene {scene_number} of {total}. "
+        "Show this scene clearly with natural animation and camera movement. "
+        f"Story: {prompt}"
+    )
+
     payload = {
         "model": AGNES_MODEL,
-        "prompt": prompt,
+        "prompt": scene_prompt[:4000],
         "mode": "text",
         "seconds": str(seconds),
         "size": "720P",
@@ -73,8 +105,6 @@ def make_video(prompt, ratio, folder, seconds):
     }
 
     with httpx.Client(timeout=90) as client:
-
-        # Create video task
         response = client.post(
             f"{AGNES_API}/v1/videos",
             headers=headers,
@@ -94,12 +124,8 @@ def make_video(prompt, ratio, folder, seconds):
             video_id = data["data"].get("video_id")
 
         if not video_id:
-            raise RuntimeError(
-                "Agnes response mein video_id nahi mila. "
-                f"Response keys: {list(data.keys())}"
-            )
+            raise RuntimeError("Agnes response mein video_id nahi mila.")
 
-        # Poll the video task
         result = None
 
         for attempt in range(180):
@@ -127,9 +153,7 @@ def make_video(prompt, ratio, folder, seconds):
             except httpx.TimeoutException:
                 continue
 
-            status = str(
-                result.get("status", "")
-            ).lower()
+            status = str(result.get("status", "")).lower()
 
             if status == "completed":
                 break
@@ -138,30 +162,22 @@ def make_video(prompt, ratio, folder, seconds):
                 raise RuntimeError(
                     str(result.get("error") or "Video generation failed.")
                 )
-
         else:
-            raise TimeoutError(
-                "Video banne mein bahut samay laga. Baad mein try karein."
-            )
+            raise TimeoutError("Agnes video banane mein bahut samay laga.")
 
         video_url = result.get("url")
 
-        if not video_url:
-            raise RuntimeError(
-                "Video complete hua, lekin video URL nahi mila."
-            )
-
-        if not video_url.startswith(("https://", "http://")):
-            raise RuntimeError("Agnes ne valid video URL nahi diya.")
+        if not video_url or not video_url.startswith(("https://", "http://")):
+            raise RuntimeError("Agnes se valid video URL nahi mila.")
 
         download = client.get(video_url, timeout=240)
         download.raise_for_status()
 
-        target = folder / "scene.mp4"
+        target = folder / f"scene_{scene_number:02d}.mp4"
         target.write_bytes(download.content)
 
         if not target.exists() or target.stat().st_size == 0:
-            raise RuntimeError("Downloaded video file khaali hai.")
+            raise RuntimeError("Downloaded scene khaali hai.")
 
         return target
 
@@ -177,8 +193,7 @@ async def make_voice(text, output, language):
 
 
 def make_music(output, seconds):
-    # This is a soft background tone, not a real music track.
-    fade = max(0, seconds - 1)
+    fade = max(0, seconds - 2)
 
     subprocess.run(
         [
@@ -186,15 +201,80 @@ def make_music(output, seconds):
             "-f", "lavfi", "-i",
             f"sine=frequency=220:duration={seconds}",
             "-filter:a",
-            f"volume=0.025,afade=t=in:st=0:d=1,afade=t=out:st={fade}:d=1",
+            f"volume=0.025,afade=t=in:st=0:d=1,"
+            f"afade=t=out:st={fade}:d=1",
             "-ac", "2",
             str(output)
         ],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        timeout=60
+        timeout=120
     )
+
+
+def normalize_scene(source, target, ratio):
+    if ratio == "9:16":
+        size = "720:1280"
+    else:
+        size = "1280:720"
+
+    subprocess.run(
+        [
+            ffmpeg_path(), "-y",
+            "-i", str(source),
+            "-an",
+            "-vf",
+            f"scale={size}:force_original_aspect_ratio=decrease,"
+            f"pad={size}:(ow-iw)/2:(oh-ih)/2",
+            "-r", "24",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(target)
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=300
+    )
+
+
+def join_scenes(folder, scenes, ratio):
+    normalized = []
+
+    for i, scene in enumerate(scenes, start=1):
+        target = folder / f"normalized_{i:02d}.mp4"
+        normalize_scene(scene, target, ratio)
+        normalized.append(target)
+
+    list_file = folder / "concat_list.txt"
+
+    with list_file.open("w", encoding="utf-8") as f:
+        for item in normalized:
+            f.write(f"file '{item.name}'\n")
+
+    joined = folder / "joined.mp4"
+
+    subprocess.run(
+        [
+            ffmpeg_path(), "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(list_file),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(joined)
+        ],
+        cwd=str(folder),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=300
+    )
+
+    return joined
 
 
 async def run_job(job_id, req):
@@ -202,28 +282,55 @@ async def run_job(job_id, req):
     folder.mkdir(parents=True, exist_ok=True)
 
     seconds = req.duration_seconds
+    scene_count = (seconds + 7) // 8
+    base = seconds // scene_count
+    extra = seconds % scene_count
+
+    scene_durations = [
+        base + (1 if i < extra else 0)
+        for i in range(scene_count)
+    ]
+
+    story_parts = split_story(req.prompt, scene_count)
 
     try:
         JOBS[job_id]["status"] = "processing"
-        JOBS[job_id]["message"] = "AI video scene ban raha hai..."
+        scenes = []
+        elapsed = 0
 
-        scene = await asyncio.to_thread(
-            make_video,
-            req.prompt,
-            req.aspect_ratio,
+        for i, clip_seconds in enumerate(scene_durations):
+            scene_number = i + 1
+
+            JOBS[job_id]["message"] = (
+                f"AI scene {scene_number}/{scene_count} ban raha hai..."
+            )
+
+            scene = await asyncio.to_thread(
+                make_video,
+                story_parts[i],
+                req.aspect_ratio,
+                folder,
+                clip_seconds,
+                scene_number,
+                scene_count
+            )
+
+            scenes.append(scene)
+            elapsed += clip_seconds
+
+        JOBS[job_id]["message"] = "Sabhi scenes jode ja rahe hain..."
+
+        joined = await asyncio.to_thread(
+            join_scenes,
             folder,
-            seconds
+            scenes,
+            req.aspect_ratio
         )
 
         JOBS[job_id]["message"] = "Hindi voice taiyar ho rahi hai..."
 
         voice = folder / "voice.mp3"
-
-        await make_voice(
-            req.prompt,
-            voice,
-            req.voice_language
-        )
+        await make_voice(req.prompt, voice, req.voice_language)
 
         final = folder / "final.mp4"
 
@@ -231,41 +338,37 @@ async def run_job(job_id, req):
             JOBS[job_id]["message"] = "Audio aur video jode ja rahe hain..."
 
             music = folder / "music.wav"
-
-            await asyncio.to_thread(
-                make_music,
-                music,
-                seconds
-            )
+            await asyncio.to_thread(make_music, music, seconds)
 
             cmd = [
                 ffmpeg_path(), "-y",
-                "-i", str(scene),
+                "-i", str(joined),
                 "-i", str(voice),
                 "-i", str(music),
                 "-filter_complex",
                 "[1:a]volume=1[v];"
                 "[2:a]volume=0.16[m];"
-                "[v][m]amix=inputs=2:duration=first[a]",
+                "[v][m]amix=inputs=2:duration=longest,"
+                "apad[a]",
                 "-map", "0:v:0",
                 "-map", "[a]",
+                "-t", str(seconds),
                 "-c:v", "copy",
                 "-c:a", "aac",
-                "-shortest",
                 "-movflags", "+faststart",
                 str(final)
             ]
-
         else:
             cmd = [
                 ffmpeg_path(), "-y",
-                "-i", str(scene),
+                "-i", str(joined),
                 "-i", str(voice),
                 "-map", "0:v:0",
                 "-map", "1:a:0",
+                "-af", "apad",
+                "-t", str(seconds),
                 "-c:v", "copy",
                 "-c:a", "aac",
-                "-shortest",
                 "-movflags", "+faststart",
                 str(final)
             ]
@@ -284,9 +387,7 @@ async def run_job(job_id, req):
 
         JOBS[job_id]["status"] = "completed"
         JOBS[job_id]["message"] = "Aapka video ready hai!"
-        JOBS[job_id]["video_url"] = (
-            f"/outputs/{job_id}/final.mp4"
-        )
+        JOBS[job_id]["video_url"] = f"/outputs/{job_id}/final.mp4"
 
     except Exception as exc:
         JOBS[job_id]["status"] = "failed"
@@ -334,7 +435,6 @@ async def generate(req: GenerateRequest):
         "video_url": None
     }
 
-    # Start generation in the background
     asyncio.create_task(run_job(job_id, req))
 
     return {
