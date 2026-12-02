@@ -21,6 +21,9 @@ OUT.mkdir(exist_ok=True)
 AGNES_API = "https://apihub.agnes-ai.com"
 AGNES_MODEL = "agnes-video-2.5-flash"
 
+# Maximum number of scenes generated at the same time.
+SCENE_CONCURRENCY = 2
+
 JOBS = {}
 
 app = FastAPI(title="Free AI Cartoon Video Maker API")
@@ -106,8 +109,10 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
     with httpx.Client(timeout=90) as client:
         response = None
 
-        # Retry temporary Agnes busy/rate-limit responses up to 10 times.
-        for retry in range(10):
+        # Retry temporary busy/rate-limit responses with increasing waits.
+        retry_waits = [20, 40, 60, 60, 60, 60]
+
+        for retry, wait_seconds in enumerate(retry_waits):
             response = client.post(
                 f"{AGNES_API}/v1/videos",
                 headers=headers,
@@ -135,13 +140,13 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
                     + response.text[:300]
                 )
 
-            if retry == 9:
+            if retry == len(retry_waits) - 1:
                 raise RuntimeError(
-                    "Agnes server 10 baar koshish ke baad bhi busy hai. "
-                    "Thodi der baad dobara try karein."
+                    "Agnes server abhi busy hai. "
+                    "Kuch der baad dobara try karein."
                 )
 
-            time.sleep(60)
+            time.sleep(wait_seconds)
 
         if response is None or response.is_error:
             raise RuntimeError("Agnes se video request accept nahi hui.")
@@ -306,6 +311,20 @@ def join_scenes(folder, scenes, ratio):
     return joined
 
 
+async def generate_one_scene(
+    story_part, ratio, folder, clip_seconds, scene_number, scene_count
+):
+    return await asyncio.to_thread(
+        make_video,
+        story_part,
+        ratio,
+        folder,
+        clip_seconds,
+        scene_number,
+        scene_count
+    )
+
+
 async def run_job(job_id, req):
     folder = OUT / job_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -324,26 +343,46 @@ async def run_job(job_id, req):
 
     try:
         JOBS[job_id]["status"] = "processing"
-        scenes = []
+        scenes = [None] * scene_count
 
-        for i, clip_seconds in enumerate(scene_durations):
-            scene_number = i + 1
+        # Generate scenes in small batches of two, preserving their order.
+        for batch_start in range(0, scene_count, SCENE_CONCURRENCY):
+            batch_end = min(
+                batch_start + SCENE_CONCURRENCY, scene_count
+            )
+            batch_numbers = list(range(batch_start, batch_end))
 
             JOBS[job_id]["message"] = (
-                f"AI scene {scene_number}/{scene_count} ban raha hai..."
+                f"AI scene {batch_start + 1}-{batch_end}/"
+                f"{scene_count} ek saath ban rahe hain..."
             )
 
-            scene = await asyncio.to_thread(
-                make_video,
-                story_parts[i],
-                req.aspect_ratio,
-                folder,
-                clip_seconds,
-                scene_number,
-                scene_count
+            tasks = [
+                generate_one_scene(
+                    story_parts[i],
+                    req.aspect_ratio,
+                    folder,
+                    scene_durations[i],
+                    i + 1,
+                    scene_count
+                )
+                for i in batch_numbers
+            ]
+
+            results = await asyncio.gather(
+                *tasks, return_exceptions=True
             )
 
-            scenes.append(scene)
+            errors = [
+                result for result in results
+                if isinstance(result, BaseException)
+            ]
+
+            if errors:
+                raise RuntimeError(str(errors[0]))
+
+            for i, scene in zip(batch_numbers, results):
+                scenes[i] = scene
 
         JOBS[job_id]["message"] = "Sabhi scenes jode ja rahe hain..."
 
