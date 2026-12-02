@@ -9,6 +9,7 @@ from pathlib import Path
 
 import edge_tts
 import httpx
+from magic_hour import Client
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -18,18 +19,16 @@ ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "outputs"
 OUT.mkdir(exist_ok=True)
 
-AGNES_API = "https://apihub.agnes-ai.com"
-AGNES_MODEL = "agnes-video-2.5-flash"
+MAGIC_HOUR_MODEL = "ltx-2.5"
+MAGIC_HOUR_RESOLUTION = "480p"
+MAGIC_HOUR_MAX_WAIT_SECONDS = 180
 
 JOBS = {}
-
 SCENE_TIMEOUT_SECONDS = 180
-POLL_INTERVAL_SECONDS = 5
 
 
-def log_agnes(message):
-    """Render Logs mein Agnes ki request/response details dikhaye."""
-    print(f"[AGNES] {message}", flush=True)
+def log_video(message):
+    print(f"[MAGIC_HOUR] {message}", flush=True)
 
 
 app = FastAPI(title="Free AI Cartoon Video Maker API")
@@ -82,198 +81,119 @@ def split_story(prompt, count):
 
 
 def make_video(prompt, ratio, folder, seconds, scene_number, total):
-    api_key = os.getenv("AGNES_API_KEY")
+    api_key = os.getenv("MAGIC_HOUR_API_KEY")
     if not api_key:
-        raise RuntimeError("AGNES_API_KEY Render Environment mein nahi mila.")
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
-
-    scene_prompt = (
-        "Create a high quality animated cartoon story video. "
-        "Keep the same characters, clothing, faces and visual style "
-        "consistent across all scenes. "
-        f"This is scene {scene_number} of {total}. "
-        "Show this scene clearly with natural animation and camera movement. "
-        f"Story: {prompt}"
-    )
-
-    payload = {
-        "model": AGNES_MODEL,
-        "prompt": scene_prompt[:4000],
-        "mode": "text",
-        "seconds": str(seconds),
-        "size": "720P",
-        "aspect_ratio": ratio,
-        "n": 1
-    }
-
-    log_agnes(
-        f"Scene {scene_number}/{total}: create request start; "
-        f"model={AGNES_MODEL}, seconds={seconds}, ratio={ratio}"
-    )
-
-    with httpx.Client(timeout=httpx.Timeout(30, connect=15)) as client:
-        try:
-            response = client.post(
-                f"{AGNES_API}/v1/videos",
-                headers=headers,
-                json=payload
-            )
-        except httpx.HTTPError as exc:
-            log_agnes(
-                f"Scene {scene_number}: connection exception "
-                f"{type(exc).__name__}: {str(exc)[:300]}"
-            )
-            raise RuntimeError(
-                f"Agnes se connection nahi ho paya: {str(exc)[:180]}"
-            )
-
-        # HTTP status aur Agnes ka response body Render Logs mein record hoga.
-        response_body = response.text[:2000]
-        log_agnes(
-            f"Scene {scene_number}: create response "
-            f"HTTP {response.status_code}; body={response_body!r}"
+        raise RuntimeError(
+            "MAGIC_HOUR_API_KEY Render Environment mein nahi mila."
         )
 
-        if response.is_error:
-            error_text = response.text[:500].lower()
+    scene_prompt = (
+        "Create a high quality 3D animated cartoon story video. "
+        "Keep characters, clothing, faces and visual style consistent. "
+        "Use natural character animation and smooth camera movement. "
+        f"This is scene {scene_number} of {total}. "
+        f"Scene description: {prompt}"
+    )
 
-            if response.status_code == 429 or (
-                response.status_code == 503 and (
-                    "video_queue_full" in error_text
-                    or "queue is full" in error_text
-                )
-            ):
+    log_video(
+        f"Scene {scene_number}/{total}: starting; "
+        f"model={MAGIC_HOUR_MODEL}, seconds={seconds}, "
+        f"ratio={ratio}, resolution={MAGIC_HOUR_RESOLUTION}"
+    )
+
+    try:
+        client = Client(token=api_key)
+        result = client.v1.text_to_video.generate(
+            end_seconds=float(seconds),
+            style={"prompt": scene_prompt[:3900]},
+            aspect_ratio=ratio,
+            audio=False,
+            model=MAGIC_HOUR_MODEL,
+            name=f"Cartoon scene {scene_number}",
+            resolution=MAGIC_HOUR_RESOLUTION,
+            wait_for_completion=True,
+            download_outputs=True,
+            download_directory=str(folder),
+            max_wait_seconds=MAGIC_HOUR_MAX_WAIT_SECONDS,
+        )
+
+        status = str(getattr(result, "status", "") or "").lower()
+        project_id = getattr(result, "id", None)
+        log_video(
+            f"Scene {scene_number}: initial result "
+            f"id={project_id}, status={status}"
+        )
+
+        if status in ("queued", "rendering", "processing", "in_progress"):
+            if not project_id:
                 raise RuntimeError(
-                    "Agnes video queue abhi full hai. "
-                    "Request turant rok di gayi; lamba intezar nahi karaya. "
-                    f"Agnes detail: {response.text[:250]}"
+                    "Magic Hour ne project ID nahi diya; status check nahi ho saka."
                 )
+            result = client.v1.video_projects.check_result(
+                id=project_id,
+                wait_for_completion=True,
+                download_outputs=True,
+                download_directory=str(folder),
+                max_wait_seconds=MAGIC_HOUR_MAX_WAIT_SECONDS,
+            )
+            status = str(getattr(result, "status", "") or "").lower()
+            log_video(
+                f"Scene {scene_number}: resumed result "
+                f"id={project_id}, status={status}"
+            )
 
+        if status and status not in ("complete", "completed", "success"):
             raise RuntimeError(
-                f"Agnes request error {response.status_code}: "
-                + response.text[:250]
+                f"Magic Hour video abhi complete nahi hua. Status: {status}. "
+                "Dobara Generate dabane se pehle Render Logs check karein."
             )
 
-        try:
-            data = response.json()
-        except ValueError:
-            log_agnes(f"Scene {scene_number}: response JSON parse failed")
-            raise RuntimeError("Agnes ka response samajh nahi aaya.")
+        downloaded_paths = getattr(result, "downloaded_paths", None) or []
+        candidates = []
+        for item in downloaded_paths:
+            candidates.append(Path(str(item)))
 
-        video_id = data.get("video_id")
-        if not video_id and isinstance(data.get("data"), dict):
-            video_id = data["data"].get("video_id")
+        # SDK versions may return paths in a response object; inspect output
+        # folder as a safe fallback, excluding files from other scenes.
+        candidates.extend(
+            p for p in folder.glob("*")
+            if p.suffix.lower() in (".mp4", ".mov", ".webm")
+        )
 
-        if not video_id:
-            log_agnes(
-                f"Scene {scene_number}: successful HTTP response "
-                f"but video_id missing; parsed={str(data)[:1000]}"
+        source = next(
+            (
+                p for p in candidates
+                if p.exists() and p.is_file() and p.stat().st_size > 0
+                and p.name != f"scene_{scene_number:02d}.mp4"
+            ),
+            None
+        )
+
+        if source is None:
+            raise RuntimeError(
+                "Magic Hour ne generation response diya, lekin downloaded "
+                "video file nahi mili. Render Logs check karein."
             )
-            raise RuntimeError("Agnes ne video ID nahi di; video start nahi hua.")
-
-        log_agnes(f"Scene {scene_number}: accepted; video_id={video_id}")
-
-        deadline = time.monotonic() + SCENE_TIMEOUT_SECONDS
-        result = None
-
-        while time.monotonic() < deadline:
-            time.sleep(POLL_INTERVAL_SECONDS)
-
-            try:
-                check = client.get(
-                    f"{AGNES_API}/agnesapi",
-                    headers=headers,
-                    params={
-                        "video_id": video_id,
-                        "model_name": AGNES_MODEL
-                    },
-                    timeout=20
-                )
-
-                if check.status_code in (
-                    408, 429, 500, 502, 503, 504, 520, 522, 524
-                ):
-                    log_agnes(
-                        f"Scene {scene_number}: poll HTTP "
-                        f"{check.status_code}; body={check.text[:500]!r}"
-                    )
-                    continue
-
-                check.raise_for_status()
-                result = check.json()
-
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                log_agnes(
-                    f"Scene {scene_number}: poll connection issue "
-                    f"{type(exc).__name__}: {str(exc)[:200]}"
-                )
-                continue
-            except httpx.HTTPStatusError as exc:
-                log_agnes(
-                    f"Scene {scene_number}: poll HTTP error "
-                    f"{exc.response.status_code}; "
-                    f"body={exc.response.text[:500]!r}"
-                )
-                raise RuntimeError(
-                    f"Agnes status check error {exc.response.status_code}"
-                )
-
-            status = str(result.get("status", "")).lower()
-            log_agnes(
-                f"Scene {scene_number}: poll status={status!r}; "
-                f"response={str(result)[:700]}"
-            )
-
-            if status == "completed":
-                break
-
-            if status in ("failed", "error", "cancelled"):
-                raise RuntimeError(
-                    str(result.get("error") or "Agnes video generation failed.")
-                )
-        else:
-            log_agnes(
-                f"Scene {scene_number}: timed out after "
-                f"{SCENE_TIMEOUT_SECONDS} seconds; video_id={video_id}"
-            )
-            raise TimeoutError(
-                f"Scene {scene_number} 3 minute mein complete nahi hua. "
-                "Request timeout kar di gayi."
-            )
-
-        video_url = result.get("url")
-        if not video_url or not video_url.startswith(("https://", "http://")):
-            log_agnes(
-                f"Scene {scene_number}: completed but valid video URL missing; "
-                f"response={str(result)[:1000]}"
-            )
-            raise RuntimeError("Agnes se valid video URL nahi mila.")
-
-        try:
-            download = client.get(video_url, timeout=60)
-            download.raise_for_status()
-            log_agnes(
-                f"Scene {scene_number}: video download HTTP "
-                f"{download.status_code}; bytes={len(download.content)}"
-            )
-        except httpx.HTTPError as exc:
-            log_agnes(
-                f"Scene {scene_number}: video download failed "
-                f"{type(exc).__name__}: {str(exc)[:250]}"
-            )
-            raise RuntimeError(f"Video download nahi hua: {str(exc)[:180]}")
 
         target = folder / f"scene_{scene_number:02d}.mp4"
-        target.write_bytes(download.content)
+        if source.resolve() != target.resolve():
+            shutil.copyfile(source, target)
 
         if not target.exists() or target.stat().st_size == 0:
-            raise RuntimeError("Downloaded scene khaali hai.")
+            raise RuntimeError("Downloaded Magic Hour scene khaali hai.")
 
+        log_video(
+            f"Scene {scene_number}: downloaded successfully; "
+            f"bytes={target.stat().st_size}"
+        )
         return target
+
+    except Exception as exc:
+        log_video(
+            f"Scene {scene_number}: FAILED "
+            f"{type(exc).__name__}: {str(exc)[:1000]}"
+        )
+        raise RuntimeError(f"Magic Hour error: {str(exc)[:450]}")
 
 
 async def make_voice(text, output, language):
@@ -385,7 +305,7 @@ async def run_job(job_id, req):
             JOBS[job_id]["message"] = (
                 f"AI scene {scene_number}/{scene_count} ban raha hai..."
             )
-            log_agnes(
+            log_video(
                 f"Job {job_id}: starting scene {scene_number}/{scene_count}"
             )
 
@@ -465,7 +385,10 @@ async def run_job(job_id, req):
         JOBS[job_id]["video_url"] = f"/outputs/{job_id}/final.mp4"
 
     except Exception as exc:
-        log_agnes(f"Job {job_id}: FAILED: {type(exc).__name__}: {str(exc)[:1000]}")
+        log_video(
+            f"Job {job_id}: FAILED: "
+            f"{type(exc).__name__}: {str(exc)[:1000]}"
+        )
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["message"] = str(exc)[:500]
         JOBS[job_id]["video_url"] = None
@@ -484,9 +407,9 @@ def health():
     return {
         "status": "ok",
         "ffmpeg_available": bool(ffmpeg_path()),
-        "video_provider": AGNES_MODEL,
+        "video_provider": MAGIC_HOUR_MODEL,
         "background_jobs": True,
-        "scene_timeout_seconds": SCENE_TIMEOUT_SECONDS,
+        "scene_timeout_seconds": MAGIC_HOUR_MAX_WAIT_SECONDS,
         "parallel_scenes": 1
     }
 
@@ -505,6 +428,12 @@ async def generate(req: GenerateRequest):
             detail="9:16 ya 16:9 select karein."
         )
 
+    if not os.getenv("MAGIC_HOUR_API_KEY"):
+        raise HTTPException(
+            status_code=500,
+            detail="MAGIC_HOUR_API_KEY Render Environment mein nahi mila."
+        )
+
     job_id = uuid.uuid4().hex[:12]
     JOBS[job_id] = {
         "status": "queued",
@@ -512,7 +441,10 @@ async def generate(req: GenerateRequest):
         "video_url": None
     }
 
-    log_agnes(f"Job {job_id}: /generate accepted; duration={req.duration_seconds}")
+    log_video(
+        f"Job {job_id}: /generate accepted; "
+        f"duration={req.duration_seconds}"
+    )
     asyncio.create_task(run_job(job_id, req))
 
     return {
