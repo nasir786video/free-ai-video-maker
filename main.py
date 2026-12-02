@@ -21,10 +21,12 @@ OUT.mkdir(exist_ok=True)
 AGNES_API = "https://apihub.agnes-ai.com"
 AGNES_MODEL = "agnes-video-2.5-flash"
 
-# Maximum number of scenes generated at the same time.
-SCENE_CONCURRENCY = 2
-
 JOBS = {}
+
+# Busy queue par lamba intezar nahi: request ko turant fail karo.
+# Accepted video ke liye har scene ko maximum 3 minute poll karo.
+SCENE_TIMEOUT_SECONDS = 180
+POLL_INTERVAL_SECONDS = 5
 
 app = FastAPI(title="Free AI Cartoon Video Maker API")
 
@@ -70,15 +72,13 @@ def split_story(prompt, count):
     for i in range(count):
         start = len(sentences) * i // count
         end = len(sentences) * (i + 1) // count
-        part = " ".join(sentences[start:end])
-        groups.append(part or prompt)
+        groups.append(" ".join(sentences[start:end]) or prompt)
 
     return groups
 
 
 def make_video(prompt, ratio, folder, seconds, scene_number, total):
     api_key = os.getenv("AGNES_API_KEY")
-
     if not api_key:
         raise RuntimeError("AGNES_API_KEY Render Environment mein nahi mila.")
 
@@ -106,64 +106,54 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
         "n": 1
     }
 
-    with httpx.Client(timeout=90) as client:
-        response = None
-
-        # Retry temporary busy/rate-limit responses with increasing waits.
-        retry_waits = [20, 40, 60, 60, 60, 60]
-
-        for retry, wait_seconds in enumerate(retry_waits):
+    with httpx.Client(timeout=httpx.Timeout(30, connect=15)) as client:
+        try:
             response = client.post(
                 f"{AGNES_API}/v1/videos",
                 headers=headers,
                 json=payload
             )
-
-            if not response.is_error:
-                break
-
-            error_text = response.text[:500].lower()
-            temporary_error = (
-                response.status_code == 429
-                or (
-                    response.status_code == 503
-                    and (
-                        "video_queue_full" in error_text
-                        or "queue is full" in error_text
-                    )
-                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Agnes se connection nahi ho paya: {str(exc)[:180]}"
             )
 
-            if not temporary_error:
+        if response.is_error:
+            error_text = response.text[:500].lower()
+
+            if response.status_code == 429 or (
+                response.status_code == 503 and (
+                    "video_queue_full" in error_text
+                    or "queue is full" in error_text
+                )
+            ):
                 raise RuntimeError(
-                    f"Agnes create error {response.status_code}: "
-                    + response.text[:300]
+                    "Agnes video queue abhi full hai. "
+                    "Request turant rok di gayi; lamba intezar nahi karaya."
                 )
 
-            if retry == len(retry_waits) - 1:
-                raise RuntimeError(
-                    "Agnes server abhi busy hai. "
-                    "Kuch der baad dobara try karein."
-                )
+            raise RuntimeError(
+                f"Agnes request error {response.status_code}: "
+                + response.text[:250]
+            )
 
-            time.sleep(wait_seconds)
+        try:
+            data = response.json()
+        except ValueError:
+            raise RuntimeError("Agnes ka response samajh nahi aaya.")
 
-        if response is None or response.is_error:
-            raise RuntimeError("Agnes se video request accept nahi hui.")
-
-        data = response.json()
         video_id = data.get("video_id")
-
         if not video_id and isinstance(data.get("data"), dict):
             video_id = data["data"].get("video_id")
 
         if not video_id:
-            raise RuntimeError("Agnes response mein video_id nahi mila.")
+            raise RuntimeError("Agnes ne video ID nahi di; video start nahi hua.")
 
+        deadline = time.monotonic() + SCENE_TIMEOUT_SECONDS
         result = None
 
-        for attempt in range(180):
-            time.sleep(5)
+        while time.monotonic() < deadline:
+            time.sleep(POLL_INTERVAL_SECONDS)
 
             try:
                 check = client.get(
@@ -173,7 +163,7 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
                         "video_id": video_id,
                         "model_name": AGNES_MODEL
                     },
-                    timeout=60
+                    timeout=20
                 )
 
                 if check.status_code in (
@@ -184,7 +174,7 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
                 check.raise_for_status()
                 result = check.json()
 
-            except httpx.TimeoutException:
+            except (httpx.TimeoutException, httpx.TransportError):
                 continue
 
             status = str(result.get("status", "")).lower()
@@ -194,18 +184,23 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
 
             if status in ("failed", "error", "cancelled"):
                 raise RuntimeError(
-                    str(result.get("error") or "Video generation failed.")
+                    str(result.get("error") or "Agnes video generation failed.")
                 )
         else:
-            raise TimeoutError("Agnes video banane mein bahut samay laga.")
+            raise TimeoutError(
+                f"Scene {scene_number} 3 minute mein complete nahi hua. "
+                "Request timeout kar di gayi."
+            )
 
         video_url = result.get("url")
-
         if not video_url or not video_url.startswith(("https://", "http://")):
             raise RuntimeError("Agnes se valid video URL nahi mila.")
 
-        download = client.get(video_url, timeout=240)
-        download.raise_for_status()
+        try:
+            download = client.get(video_url, timeout=60)
+            download.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Video download nahi hua: {str(exc)[:180]}")
 
         target = folder / f"scene_{scene_number:02d}.mp4"
         target.write_bytes(download.content)
@@ -217,18 +212,17 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
 
 
 async def make_voice(text, output, language):
-    if language.lower().startswith("hi"):
-        voice = "hi-IN-SwaraNeural"
-    else:
-        voice = "en-US-AriaNeural"
-
+    voice = (
+        "hi-IN-SwaraNeural"
+        if language.lower().startswith("hi")
+        else "en-US-AriaNeural"
+    )
     communicate = edge_tts.Communicate(text, voice)
     await communicate.save(str(output))
 
 
 def make_music(output, seconds):
     fade = max(0, seconds - 2)
-
     subprocess.run(
         [
             ffmpeg_path(), "-y",
@@ -248,11 +242,7 @@ def make_music(output, seconds):
 
 
 def normalize_scene(source, target, ratio):
-    if ratio == "9:16":
-        size = "720:1280"
-    else:
-        size = "1280:720"
-
+    size = "720:1280" if ratio == "9:16" else "1280:720"
     subprocess.run(
         [
             ffmpeg_path(), "-y",
@@ -277,20 +267,17 @@ def normalize_scene(source, target, ratio):
 
 def join_scenes(folder, scenes, ratio):
     normalized = []
-
     for i, scene in enumerate(scenes, start=1):
         target = folder / f"normalized_{i:02d}.mp4"
         normalize_scene(scene, target, ratio)
         normalized.append(target)
 
     list_file = folder / "concat_list.txt"
-
     with list_file.open("w", encoding="utf-8") as f:
         for item in normalized:
             f.write(f"file '{item.name}'\n")
 
     joined = folder / "joined.mp4"
-
     subprocess.run(
         [
             ffmpeg_path(), "-y",
@@ -307,22 +294,7 @@ def join_scenes(folder, scenes, ratio):
         stderr=subprocess.PIPE,
         timeout=300
     )
-
     return joined
-
-
-async def generate_one_scene(
-    story_part, ratio, folder, clip_seconds, scene_number, scene_count
-):
-    return await asyncio.to_thread(
-        make_video,
-        story_part,
-        ratio,
-        folder,
-        clip_seconds,
-        scene_number,
-        scene_count
-    )
 
 
 async def run_job(job_id, req):
@@ -333,68 +305,40 @@ async def run_job(job_id, req):
     scene_count = (seconds + 7) // 8
     base = seconds // scene_count
     extra = seconds % scene_count
-
     scene_durations = [
         base + (1 if i < extra else 0)
         for i in range(scene_count)
     ]
-
     story_parts = split_story(req.prompt, scene_count)
 
     try:
         JOBS[job_id]["status"] = "processing"
-        scenes = [None] * scene_count
+        scenes = []
 
-        # Generate scenes in small batches of two, preserving their order.
-        for batch_start in range(0, scene_count, SCENE_CONCURRENCY):
-            batch_end = min(
-                batch_start + SCENE_CONCURRENCY, scene_count
-            )
-            batch_numbers = list(range(batch_start, batch_end))
-
+        # Ek-ek scene: Agnes par ek saath multiple requests nahi jayengi.
+        for i, clip_seconds in enumerate(scene_durations):
+            scene_number = i + 1
             JOBS[job_id]["message"] = (
-                f"AI scene {batch_start + 1}-{batch_end}/"
-                f"{scene_count} ek saath ban rahe hain..."
+                f"AI scene {scene_number}/{scene_count} ban raha hai..."
             )
 
-            tasks = [
-                generate_one_scene(
-                    story_parts[i],
-                    req.aspect_ratio,
-                    folder,
-                    scene_durations[i],
-                    i + 1,
-                    scene_count
-                )
-                for i in batch_numbers
-            ]
-
-            results = await asyncio.gather(
-                *tasks, return_exceptions=True
+            scene = await asyncio.to_thread(
+                make_video,
+                story_parts[i],
+                req.aspect_ratio,
+                folder,
+                clip_seconds,
+                scene_number,
+                scene_count
             )
+            scenes.append(scene)
 
-            errors = [
-                result for result in results
-                if isinstance(result, BaseException)
-            ]
-
-            if errors:
-                raise RuntimeError(str(errors[0]))
-
-            for i, scene in zip(batch_numbers, results):
-                scenes[i] = scene
-
-        JOBS[job_id]["message"] = "Sabhi scenes jode ja rahe hain..."
-
+        JOBS[job_id]["message"] = "Scenes jode ja rahe hain..."
         joined = await asyncio.to_thread(
-            join_scenes,
-            folder,
-            scenes,
-            req.aspect_ratio
+            join_scenes, folder, scenes, req.aspect_ratio
         )
 
         JOBS[job_id]["message"] = "Hindi voice taiyar ho rahi hai..."
-
         voice = folder / "voice.mp3"
         await make_voice(req.prompt, voice, req.voice_language)
 
@@ -402,7 +346,6 @@ async def run_job(job_id, req):
 
         if req.add_music:
             JOBS[job_id]["message"] = "Audio aur video jode ja rahe hain..."
-
             music = folder / "music.wav"
             await asyncio.to_thread(make_music, music, seconds)
 
@@ -414,8 +357,7 @@ async def run_job(job_id, req):
                 "-filter_complex",
                 "[1:a]volume=1[v];"
                 "[2:a]volume=0.16[m];"
-                "[v][m]amix=inputs=2:duration=longest,"
-                "apad[a]",
+                "[v][m]amix=inputs=2:duration=longest,apad[a]",
                 "-map", "0:v:0",
                 "-map", "[a]",
                 "-t", str(seconds),
@@ -475,7 +417,9 @@ def health():
         "status": "ok",
         "ffmpeg_available": bool(ffmpeg_path()),
         "video_provider": AGNES_MODEL,
-        "background_jobs": True
+        "background_jobs": True,
+        "scene_timeout_seconds": SCENE_TIMEOUT_SECONDS,
+        "parallel_scenes": 1
     }
 
 
@@ -494,7 +438,6 @@ async def generate(req: GenerateRequest):
         )
 
     job_id = uuid.uuid4().hex[:12]
-
     JOBS[job_id] = {
         "status": "queued",
         "message": "Aapki kahani queue mein hai.",
@@ -513,7 +456,6 @@ async def generate(req: GenerateRequest):
 @app.get("/status/{job_id}")
 def job_status(job_id: str):
     job = JOBS.get(job_id)
-
     if not job:
         raise HTTPException(
             status_code=404,
