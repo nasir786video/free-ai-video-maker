@@ -23,10 +23,14 @@ AGNES_MODEL = "agnes-video-2.5-flash"
 
 JOBS = {}
 
-# Busy queue par lamba intezar nahi: request ko turant fail karo.
-# Accepted video ke liye har scene ko maximum 3 minute poll karo.
 SCENE_TIMEOUT_SECONDS = 180
 POLL_INTERVAL_SECONDS = 5
+
+
+def log_agnes(message):
+    """Render Logs mein Agnes ki request/response details dikhaye."""
+    print(f"[AGNES] {message}", flush=True)
+
 
 app = FastAPI(title="Free AI Cartoon Video Maker API")
 
@@ -106,6 +110,11 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
         "n": 1
     }
 
+    log_agnes(
+        f"Scene {scene_number}/{total}: create request start; "
+        f"model={AGNES_MODEL}, seconds={seconds}, ratio={ratio}"
+    )
+
     with httpx.Client(timeout=httpx.Timeout(30, connect=15)) as client:
         try:
             response = client.post(
@@ -114,9 +123,20 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
                 json=payload
             )
         except httpx.HTTPError as exc:
+            log_agnes(
+                f"Scene {scene_number}: connection exception "
+                f"{type(exc).__name__}: {str(exc)[:300]}"
+            )
             raise RuntimeError(
                 f"Agnes se connection nahi ho paya: {str(exc)[:180]}"
             )
+
+        # HTTP status aur Agnes ka response body Render Logs mein record hoga.
+        response_body = response.text[:2000]
+        log_agnes(
+            f"Scene {scene_number}: create response "
+            f"HTTP {response.status_code}; body={response_body!r}"
+        )
 
         if response.is_error:
             error_text = response.text[:500].lower()
@@ -129,7 +149,8 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
             ):
                 raise RuntimeError(
                     "Agnes video queue abhi full hai. "
-                    "Request turant rok di gayi; lamba intezar nahi karaya."
+                    "Request turant rok di gayi; lamba intezar nahi karaya. "
+                    f"Agnes detail: {response.text[:250]}"
                 )
 
             raise RuntimeError(
@@ -140,6 +161,7 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
         try:
             data = response.json()
         except ValueError:
+            log_agnes(f"Scene {scene_number}: response JSON parse failed")
             raise RuntimeError("Agnes ka response samajh nahi aaya.")
 
         video_id = data.get("video_id")
@@ -147,7 +169,13 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
             video_id = data["data"].get("video_id")
 
         if not video_id:
+            log_agnes(
+                f"Scene {scene_number}: successful HTTP response "
+                f"but video_id missing; parsed={str(data)[:1000]}"
+            )
             raise RuntimeError("Agnes ne video ID nahi di; video start nahi hua.")
+
+        log_agnes(f"Scene {scene_number}: accepted; video_id={video_id}")
 
         deadline = time.monotonic() + SCENE_TIMEOUT_SECONDS
         result = None
@@ -169,15 +197,36 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
                 if check.status_code in (
                     408, 429, 500, 502, 503, 504, 520, 522, 524
                 ):
+                    log_agnes(
+                        f"Scene {scene_number}: poll HTTP "
+                        f"{check.status_code}; body={check.text[:500]!r}"
+                    )
                     continue
 
                 check.raise_for_status()
                 result = check.json()
 
-            except (httpx.TimeoutException, httpx.TransportError):
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                log_agnes(
+                    f"Scene {scene_number}: poll connection issue "
+                    f"{type(exc).__name__}: {str(exc)[:200]}"
+                )
                 continue
+            except httpx.HTTPStatusError as exc:
+                log_agnes(
+                    f"Scene {scene_number}: poll HTTP error "
+                    f"{exc.response.status_code}; "
+                    f"body={exc.response.text[:500]!r}"
+                )
+                raise RuntimeError(
+                    f"Agnes status check error {exc.response.status_code}"
+                )
 
             status = str(result.get("status", "")).lower()
+            log_agnes(
+                f"Scene {scene_number}: poll status={status!r}; "
+                f"response={str(result)[:700]}"
+            )
 
             if status == "completed":
                 break
@@ -187,6 +236,10 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
                     str(result.get("error") or "Agnes video generation failed.")
                 )
         else:
+            log_agnes(
+                f"Scene {scene_number}: timed out after "
+                f"{SCENE_TIMEOUT_SECONDS} seconds; video_id={video_id}"
+            )
             raise TimeoutError(
                 f"Scene {scene_number} 3 minute mein complete nahi hua. "
                 "Request timeout kar di gayi."
@@ -194,12 +247,24 @@ def make_video(prompt, ratio, folder, seconds, scene_number, total):
 
         video_url = result.get("url")
         if not video_url or not video_url.startswith(("https://", "http://")):
+            log_agnes(
+                f"Scene {scene_number}: completed but valid video URL missing; "
+                f"response={str(result)[:1000]}"
+            )
             raise RuntimeError("Agnes se valid video URL nahi mila.")
 
         try:
             download = client.get(video_url, timeout=60)
             download.raise_for_status()
+            log_agnes(
+                f"Scene {scene_number}: video download HTTP "
+                f"{download.status_code}; bytes={len(download.content)}"
+            )
         except httpx.HTTPError as exc:
+            log_agnes(
+                f"Scene {scene_number}: video download failed "
+                f"{type(exc).__name__}: {str(exc)[:250]}"
+            )
             raise RuntimeError(f"Video download nahi hua: {str(exc)[:180]}")
 
         target = folder / f"scene_{scene_number:02d}.mp4"
@@ -315,11 +380,13 @@ async def run_job(job_id, req):
         JOBS[job_id]["status"] = "processing"
         scenes = []
 
-        # Ek-ek scene: Agnes par ek saath multiple requests nahi jayengi.
         for i, clip_seconds in enumerate(scene_durations):
             scene_number = i + 1
             JOBS[job_id]["message"] = (
                 f"AI scene {scene_number}/{scene_count} ban raha hai..."
+            )
+            log_agnes(
+                f"Job {job_id}: starting scene {scene_number}/{scene_count}"
             )
 
             scene = await asyncio.to_thread(
@@ -398,6 +465,7 @@ async def run_job(job_id, req):
         JOBS[job_id]["video_url"] = f"/outputs/{job_id}/final.mp4"
 
     except Exception as exc:
+        log_agnes(f"Job {job_id}: FAILED: {type(exc).__name__}: {str(exc)[:1000]}")
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["message"] = str(exc)[:500]
         JOBS[job_id]["video_url"] = None
@@ -444,6 +512,7 @@ async def generate(req: GenerateRequest):
         "video_url": None
     }
 
+    log_agnes(f"Job {job_id}: /generate accepted; duration={req.duration_seconds}")
     asyncio.create_task(run_job(job_id, req))
 
     return {
