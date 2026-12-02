@@ -4,5 +4,3 @@ uvicorn
 httpx
 edge-tts
 pydantic
-gradio_client>=1.3.0
-httpx
