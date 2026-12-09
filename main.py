@@ -1,7 +1,10 @@
+
 import os
 import uuid
 import asyncio
 import subprocess
+import logging
+import math
 import httpx
 import edge_tts
 
@@ -9,7 +12,11 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("video-maker")
 
 app = FastAPI()
 
@@ -20,10 +27,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-BASE = Path("videos")
+ROOT = Path(__file__).resolve().parent
+BASE = ROOT / "videos"
 BASE.mkdir(exist_ok=True)
 
-app.mount("/videos", StaticFiles(directory="videos"), name="videos")
+app.mount("/videos", StaticFiles(directory=str(BASE)), name="videos")
 
 PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "")
 jobs = {}
@@ -34,7 +42,12 @@ class VideoRequest(BaseModel):
     duration_seconds: int = 15
     aspect_ratio: str = "9:16"
     voice_language: str = "hi"
-    add_music: bool = True
+    add_music: bool = False
+
+
+@app.get("/")
+def home():
+    return FileResponse(str(ROOT / "index.html"))
 
 
 @app.get("/health")
@@ -55,12 +68,15 @@ async def make_video(job_id, data):
         if not PIXABAY_API_KEY:
             raise Exception("PIXABAY_API_KEY Render mein set nahi hai.")
 
-        prompt = data["prompt"]
+        prompt = data["prompt"].strip()
         words = [
             w for w in prompt.replace(",", " ").replace(".", " ").split()
             if w.isascii() and w.isalpha() and len(w) > 2
         ]
         query = " ".join(words[:3]) if words else "nature"
+
+        duration = max(8, min(60, int(data["duration_seconds"])))
+        clips_needed = math.ceil(duration / 6)
 
         async with httpx.AsyncClient(timeout=60) as client:
             response = await client.get(
@@ -68,7 +84,7 @@ async def make_video(job_id, data):
                 params={
                     "key": PIXABAY_API_KEY,
                     "q": query,
-                    "per_page": 5,
+                    "per_page": 20,
                     "safesearch": "true"
                 }
             )
@@ -79,10 +95,12 @@ async def make_video(job_id, data):
             raise Exception("Is kahani ke liye free footage nahi mila.")
 
         clips = []
-        for i, item in enumerate(results[:3]):
+        for i, item in enumerate(results):
+            if len(clips) >= clips_needed:
+                break
+
             videos = item.get("videos", {})
             video = videos.get("medium") or videos.get("small")
-
             if not video:
                 continue
 
@@ -98,26 +116,35 @@ async def make_video(job_id, data):
         if not clips:
             raise Exception("Video clips download nahi ho sake.")
 
-        ratio = data.get("aspect_ratio", "9:16")
+        ratio = data["aspect_ratio"]
         if ratio == "16:9":
             scale = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720"
         else:
             scale = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
 
         processed = []
+        remaining = duration
+
         for i, clip in enumerate(clips):
+            segment = min(6, remaining)
             out = folder / f"part{i}.mp4"
+
             subprocess.run([
                 "ffmpeg", "-y", "-i", str(clip),
-                "-t", "6",
+                "-t", str(segment),
                 "-vf", scale,
                 "-an",
                 "-c:v", "libx264",
                 "-preset", "veryfast",
                 "-pix_fmt", "yuv420p",
                 str(out)
-            ], check=True, capture_output=True)
+            ], check=True, capture_output=True, timeout=120)
+
             processed.append(out)
+            remaining -= segment
+
+            if remaining <= 0:
+                break
 
         list_file = folder / "list.txt"
         list_file.write_text(
@@ -129,13 +156,14 @@ async def make_video(job_id, data):
             "ffmpeg", "-y", "-f", "concat", "-safe", "0",
             "-i", str(list_file),
             "-c", "copy", str(silent)
-        ], check=True, capture_output=True)
+        ], check=True, capture_output=True, timeout=120)
 
         voice = folder / "voice.mp3"
         voice_name = "hi-IN-MadhurNeural"
-        if data.get("voice_language") == "en":
+
+        if data["voice_language"] == "en":
             voice_name = "en-US-GuyNeural"
-        elif data.get("voice_language") == "ur":
+        elif data["voice_language"] == "ur":
             voice_name = "ur-PK-AsadNeural"
 
         speech = edge_tts.Communicate(prompt, voice_name)
@@ -151,8 +179,9 @@ async def make_video(job_id, data):
             "-c:v", "copy",
             "-c:a", "aac",
             "-shortest",
+            "-movflags", "+faststart",
             str(final)
-        ], check=True, capture_output=True)
+        ], check=True, capture_output=True, timeout=180)
 
         jobs[job_id] = {
             "status": "completed",
@@ -160,6 +189,7 @@ async def make_video(job_id, data):
         }
 
     except Exception as e:
+        log.exception("Video generation failed")
         jobs[job_id] = {
             "status": "failed",
             "error": str(e)
@@ -174,17 +204,18 @@ async def generate(data: VideoRequest):
     job_id = str(uuid.uuid4())
     jobs[job_id] = {"status": "processing"}
 
-    asyncio.create_task(make_video(job_id, data.model_dump()))
+    # Kaam isi request mein poora hoga.
+    await make_video(job_id, data.model_dump())
 
-    return {"job_id": job_id, "status": "processing"}
+    return {
+        "job_id": job_id,
+        "status": jobs[job_id]["status"]
+    }
 
 
 @app.get("/status/{job_id}")
 def status(job_id: str):
     if job_id not in jobs:
         raise HTTPException(404, "Job nahi mila.")
+
     return jobs[job_id]
-@app.get("/")
-def home():
-    from fastapi.responses import FileResponse
-    return FileResponse("index.html")
