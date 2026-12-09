@@ -1,90 +1,82 @@
-
 <!DOCTYPE html>
 <html lang="hi">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Free AI Cartoon Video Maker</title>
+<title>Free AI Video Maker</title>
 <style>
-*{box-sizing:border-box}
-body{margin:0;padding:18px;background:#101827;color:white;font-family:Arial,sans-serif}
-.container{max-width:600px;margin:auto}
-h1{text-align:center;color:#ffd166}
-.panel{background:#1c293b;padding:16px;border-radius:13px;margin-top:16px}
-textarea,select{width:100%;padding:13px;margin:10px 0;border-radius:9px;border:1px solid #45536a;background:#202c40;color:white;font-size:16px}
-button{width:100%;padding:15px;margin-top:12px;border:0;border-radius:10px;background:#ffb703;font-size:17px;font-weight:bold}
+body{font-family:Arial,sans-serif;background:#101827;color:white;margin:0;padding:18px}
+main{max-width:600px;margin:auto}
+h1{text-align:center}
+label{display:block;margin-top:16px}
+textarea,select,button{width:100%;box-sizing:border-box;padding:13px;margin-top:7px;border-radius:8px;font-size:16px}
+textarea{height:130px}
+button{background:#16a34a;color:white;border:0;font-weight:bold;margin-top:20px}
 button:disabled{opacity:.5}
-#status{white-space:pre-wrap;line-height:1.6;color:#ffe08a;margin-top:15px}
-video{width:100%;margin-top:15px;border-radius:10px}
-a{display:block;margin-top:15px;color:#ffd166;font-weight:bold}
+#status{margin-top:18px;overflow-wrap:anywhere}
+video{width:100%;margin-top:15px}
+small{color:#cbd5e1}
 </style>
 </head>
 <body>
-<div class="container">
-<h1>🎬 Free AI Cartoon Video Maker</h1>
-<p>Apni kahani se cartoon video banaiye.</p>
-<div class="panel">
-<label>Apni kahani likhiye:</label>
-<textarea id="story" rows="5" placeholder="Apni kahani yahan likhiye..."></textarea>
+<main>
+<h1>Free AI Video Maker</h1>
+<p>Apni kahani se free footage video banayein.</p>
 
-<label>Video size:</label>
+<label>Kahani likhiye</label>
+<textarea id="story" placeholder="Yahan apni kahani likhiye..."></textarea>
+
+<label>Video Style</label>
+<select id="style">
+<option value="real">Real Footage</option>
+<option disabled>Cartoon — abhi uplabdh nahi</option>
+<option disabled>3D Animation — abhi uplabdh nahi</option>
+<option disabled>Anime — abhi uplabdh nahi</option>
+</select>
+
+<label>Video Size</label>
 <select id="ratio">
-<option value="9:16">9:16 YouTube Shorts</option>
+<option value="9:16">9:16 Shorts / Reels</option>
 <option value="16:9">16:9 YouTube</option>
 </select>
 
-<label>Video duration:</label>
+<label>Video Duration</label>
 <select id="duration">
-<option value="8" selected>8 Seconds</option>
-<option value="10">10 Seconds</option>
-<option value="12">12 Seconds</option>
+<option value="8">8 seconds</option>
+<option value="10">10 seconds</option>
+<option value="12">12 seconds</option>
+<option value="15" selected>15 seconds</option>
+<option value="30">30 seconds</option>
+<option value="45">45 seconds</option>
+<option value="60">60 seconds</option>
 </select>
 
-<button id="generate" disabled>🎥 Generate Video</button>
-<div id="status">Server ki sthiti check ho rahi hai...</div>
-<video id="video" controls playsinline hidden></video>
-<a id="download" hidden download="my-cartoon-video.mp4">Download MP4</a>
-</div>
-</div>
+<label>Voice Language</label>
+<select id="voice">
+<option value="hi">Hindi</option>
+<option value="ur">Urdu</option>
+<option value="en">English</option>
+</select>
+
+<button id="generate" onclick="generateVideo()">Generate Video</button>
+<div id="status"></div>
+<video id="player" controls style="display:none"></video>
+</main>
 
 <script>
-const API="https://free-ai-video-maker-aa3a.onrender.com";
-const button=document.getElementById("generate");
-const statusBox=document.getElementById("status");
-const video=document.getElementById("video");
-const download=document.getElementById("download");
+const API = "";
 
-async function checkHealth(){
- try{
-  const response=await fetch(API+"/health",{cache:"no-store"});
-  if(!response.ok)throw new Error();
-  const data=await response.json();
-
-  if(data.mock_mode || !data.paid_generation_enabled){
-   statusBox.textContent="Server chal raha hai, lekin real AI video generation abhi OFF hai. Isliye Generate request nahi bheji jayegi aur fake video nahi banega.";
-   button.disabled=true;
-   return;
-  }
-
-  statusBox.textContent="Server ready hai. Kahani likhiye.";
-  button.disabled=false;
- }catch(e){
-  statusBox.textContent="Server se connection nahi ho raha. Thodi der baad dobara kholiye.";
-  button.disabled=true;
- }
-}
-
-button.addEventListener("click",async()=>{
+async function generateVideo(){
  const story=document.getElementById("story").value.trim();
- if(story.length<8){
-  statusBox.textContent="Kam se kam 8 characters ki kahani likhiye.";
-  return;
- }
+ const status=document.getElementById("status");
+ const button=document.getElementById("generate");
+ const player=document.getElementById("player");
+
+ if(!story){status.textContent="Pehle kahani likhiye.";return;}
 
  button.disabled=true;
- video.hidden=true;
- download.hidden=true;
- statusBox.textContent="Request bheji ja rahi hai...";
+ player.style.display="none";
+ status.textContent="Video ban raha hai. Kripya intezar karein...";
 
  try{
   const response=await fetch(API+"/generate",{
@@ -94,48 +86,46 @@ button.addEventListener("click",async()=>{
     prompt:story,
     duration_seconds:Number(document.getElementById("duration").value),
     aspect_ratio:document.getElementById("ratio").value,
-    voice_language:"hi",
-    add_music:true
+    voice_language:document.getElementById("voice").value,
+    add_music:false
    })
   });
 
   const data=await response.json();
-  if(!response.ok)throw new Error(data.detail||"Server error.");
-  if(!data.job_id)throw new Error("Job ID nahi mila.");
+  if(!response.ok) throw new Error(data.detail||"Request fail ho gayi.");
 
   const jobId=data.job_id;
-  statusBox.textContent="Video ban raha hai...";
+  if(!jobId) throw new Error("Job ID nahi mila.");
 
-  for(let i=0;i<720;i++){
+  let finished=false;
+  for(let i=0;i<120;i++){
    await new Promise(resolve=>setTimeout(resolve,5000));
-   const r=await fetch(API+"/status/"+encodeURIComponent(jobId),{cache:"no-store"});
-   const job=await r.json();
+   const check=await fetch(API+"/status/"+jobId);
+   const result=await check.json();
 
-   statusBox.textContent=job.message||"Video ban raha hai...";
-
-   if(job.status==="completed"){
-    if(!job.video_url)throw new Error("Video URL nahi mila.");
-    const url=new URL(job.video_url,API).href;
-    video.src=url;
-    video.hidden=false;
-    download.href=url;
-    download.hidden=false;
-    statusBox.textContent="Video ready hai.";
-    return;
+   if(result.status==="completed"){
+    player.src=API+result.video_url;
+    player.style.display="block";
+    status.textContent="Video ready! Neeche play karein.";
+    finished=true;
+    break;
    }
 
-   if(job.status==="failed")throw new Error(job.message||"Video generation fail hua.");
+   if(result.status==="failed"){
+    throw new Error(result.error||"Video nahi ban saka.");
+   }
+
+   status.textContent="Video ban raha hai... Kripya intezar karein.";
   }
 
-  throw new Error("Video banne mein bahut samay lag raha hai.");
- }catch(e){
-  statusBox.textContent="Error: "+(e.message||"Server error");
- }finally{
-  await checkHealth();
- }
-});
+  if(!finished) status.textContent="Abhi video taiyar nahi hua. Baad mein status check karein.";
 
-checkHealth();
+ }catch(error){
+  status.textContent="Error: "+error.message;
+ }finally{
+  button.disabled=false;
+ }
+}
 </script>
 </body>
 </html>
