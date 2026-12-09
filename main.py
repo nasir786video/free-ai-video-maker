@@ -184,3 +184,7 @@ def status(job_id: str):
     if job_id not in jobs:
         raise HTTPException(404, "Job nahi mila.")
     return jobs[job_id]
+@app.get("/")
+def home():
+    from fastapi.responses import FileResponse
+    return FileResponse("index.html")
