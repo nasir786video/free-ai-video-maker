@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="hi">
 <head>
@@ -15,6 +16,7 @@ button{background:#16a34a;color:white;border:0;font-weight:bold;margin-top:20px}
 button:disabled{opacity:.5}
 #status{margin-top:18px;overflow-wrap:anywhere}
 video{width:100%;margin-top:15px}
+a{display:block;color:#86efac;margin-top:15px}
 small{color:#cbd5e1}
 </style>
 </head>
@@ -22,6 +24,7 @@ small{color:#cbd5e1}
 <main>
 <h1>Free AI Video Maker</h1>
 <p>Apni kahani se free footage video banayein.</p>
+<small>Yeh free stock footage aur Hindi voice ka video banata hai. AI cartoon abhi uplabdh nahi hai.</small>
 
 <label>Kahani likhiye</label>
 <textarea id="story" placeholder="Yahan apni kahani likhiye..."></textarea>
@@ -61,25 +64,29 @@ small{color:#cbd5e1}
 <button id="generate" onclick="generateVideo()">Generate Video</button>
 <div id="status"></div>
 <video id="player" controls style="display:none"></video>
+<a id="download" style="display:none" download>Download Video</a>
 </main>
 
 <script>
-const API = "";
-
 async function generateVideo(){
  const story=document.getElementById("story").value.trim();
  const status=document.getElementById("status");
  const button=document.getElementById("generate");
  const player=document.getElementById("player");
+ const download=document.getElementById("download");
 
- if(!story){status.textContent="Pehle kahani likhiye.";return;}
+ if(!story){
+  status.textContent="Pehle kahani likhiye.";
+  return;
+ }
 
  button.disabled=true;
  player.style.display="none";
+ download.style.display="none";
  status.textContent="Video ban raha hai. Kripya intezar karein...";
 
  try{
-  const response=await fetch(API+"/generate",{
+  const response=await fetch("/generate",{
    method:"POST",
    headers:{"Content-Type":"application/json"},
    body:JSON.stringify({
@@ -91,34 +98,34 @@ async function generateVideo(){
    })
   });
 
-  const data=await response.json();
-  if(!response.ok) throw new Error(data.detail||"Request fail ho gayi.");
+  const raw=await response.text();
+  let data={};
 
-  const jobId=data.job_id;
-  if(!jobId) throw new Error("Job ID nahi mila.");
-
-  let finished=false;
-  for(let i=0;i<120;i++){
-   await new Promise(resolve=>setTimeout(resolve,5000));
-   const check=await fetch(API+"/status/"+jobId);
-   const result=await check.json();
-
-   if(result.status==="completed"){
-    player.src=API+result.video_url;
-    player.style.display="block";
-    status.textContent="Video ready! Neeche play karein.";
-    finished=true;
-    break;
-   }
-
-   if(result.status==="failed"){
-    throw new Error(result.error||"Video nahi ban saka.");
-   }
-
-   status.textContent="Video ban raha hai... Kripya intezar karein.";
+  try{
+   data=JSON.parse(raw);
+  }catch(e){
+   throw new Error("Server ne JSON jawab nahi diya. HTTP "+response.status+"; "+raw.slice(0,250));
   }
 
-  if(!finished) status.textContent="Abhi video taiyar nahi hua. Baad mein status check karein.";
+  if(!response.ok){
+   throw new Error(data.detail||"Request fail ho gayi. HTTP "+response.status);
+  }
+
+  if(data.status==="failed"){
+   throw new Error(data.error||"Video nahi ban saka.");
+  }
+
+  if(data.status!=="completed" || !data.video_url){
+   throw new Error("Server se video ka link nahi mila.");
+  }
+
+  const videoUrl=data.video_url;
+  player.src=videoUrl;
+  player.style.display="block";
+  download.href=videoUrl;
+  download.style.display="block";
+  download.textContent="Download Video";
+  status.textContent="Video ready! Neeche play ya download karein.";
 
  }catch(error){
   status.textContent="Error: "+error.message;
