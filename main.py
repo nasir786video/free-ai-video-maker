@@ -25,6 +25,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    allow_credentials=True,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -69,6 +70,8 @@ async def make_video(job_id, data):
             raise Exception("PIXABAY_API_KEY Render mein set nahi hai.")
 
         prompt = data["prompt"].strip()
+
+        # Hindi kahani ke liye safe general footage search
         words = [
             w for w in prompt.replace(",", " ").replace(".", " ").split()
             if w.isascii() and w.isalpha() and len(w) > 2
@@ -92,7 +95,7 @@ async def make_video(job_id, data):
             results = response.json().get("hits", [])
 
         if not results:
-            raise Exception("Is kahani ke liye free footage nahi mila.")
+            raise Exception("Free footage nahi mila. Dusri kahani try karein.")
 
         clips = []
         for i, item in enumerate(results):
@@ -116,8 +119,7 @@ async def make_video(job_id, data):
         if not clips:
             raise Exception("Video clips download nahi ho sake.")
 
-        ratio = data["aspect_ratio"]
-        if ratio == "16:9":
+        if data["aspect_ratio"] == "16:9":
             scale = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720"
         else:
             scale = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
@@ -204,18 +206,17 @@ async def generate(data: VideoRequest):
     job_id = str(uuid.uuid4())
     jobs[job_id] = {"status": "processing"}
 
-    # Kaam isi request mein poora hoga.
-    await make_video(job_id, data.model_dump())
+    asyncio.create_task(make_video(job_id, data.model_dump()))
 
     return {
         "job_id": job_id,
-        "status": jobs[job_id]["status"]
+        "status": "processing"
     }
 
 
 @app.get("/status/{job_id}")
 def status(job_id: str):
     if job_id not in jobs:
-        raise HTTPException(404, "Job nahi mila.")
+        raise HTTPException(404, "Job nahi mila. Dobara video banayein.")
 
     return jobs[job_id]
